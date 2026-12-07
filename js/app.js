@@ -7,6 +7,7 @@ import { fromOldRow } from './modules/legacy-migration.js';
 import { median, analyzeSpeedLevels, analyzeSpeedTimeContext, analyzeHygrometricPeriods, summarizeDailyTrends, analyzeHourlyPatterns, detectRapidChanges, summarizeEnergyReadiness, summarizeRawVmiSpeed, summarizeRawVmiMode, summarizeOperatingReference, compareOperatingPeriods, buildHygrometricDiagnosis, summarizeTemperatureLimit } from './modules/analysis.js';
 import { renderCharts, resetChartViews } from './modules/charts.js';
 import { SVC_C, CH_C, SVC_T, CH_T, frame, timeFrame, hex } from './modules/ble.js';
+import { runGattConnectionWithTimeout } from './modules/gatt-connection.mjs';
 import { armDownloadTimeout } from './modules/sync.js';
 import { parseCell, recFrom, getColumnMapping, findVmiHeaderRowIndex, parseCsvRows, isCsvFile } from './modules/dataio.js';
 import { fixClock } from './modules/clock-correction.js';
@@ -52,6 +53,7 @@ window.addEventListener('unhandledrejection',e=>recordError('Promesse rejetée :
 
 let dev=null,chC=null,chT=null,pollTimer=null,snapTimer=null,reconnectTimer=null;
 let manualDisconnect=false,intentionalDisconnect=false,commandQueue=Promise.resolve(),manualCommandPending=false,polling=false,autoDone=false;
+let connectionGeneration=0,connectionRequestPending=false;
 let meta={},cur={},lastSeen={},live=[],hist=[],energyReadings=[],source='hist',selectedDate=null,daysSetting=30;
 let logLines=[],dlFrames=0;
 let download={on:false,rows:[],buf:'',total:0,sigs:new Set(),got:false,lastPacket:0,timeout:null};
@@ -278,13 +280,29 @@ function onDisconnect(){
  setStatus('Déconnecté.');
  if(!manualDisconnect&&dev){setStatus('Connexion perdue, tentative de reconnexion…');clearTimeout(reconnectTimer);reconnectTimer=setTimeout(reconnect,4000)}
 }
-async function connectCharacteristics(server){
+async function connectCharacteristics(server,attempt,setStage){
+ setStage('service.command');
  const serviceC=await server.getPrimaryService(SVC_C);
- chC=await serviceC.getCharacteristic(CH_C);
+ if(attempt!==connectionGeneration)return false;
+ setStage('characteristic.command');
+ const command=await serviceC.getCharacteristic(CH_C);
+ if(attempt!==connectionGeneration)return false;
+ setStage('service.telemetry');
  const serviceT=await server.getPrimaryService(SVC_T);
- chT=await serviceT.getCharacteristic(CH_T);
- await chT.startNotifications();chT.removeEventListener('characteristicvaluechanged',onNotification);chT.addEventListener('characteristicvaluechanged',onNotification);
- try{await chC.startNotifications();chC.removeEventListener('characteristicvaluechanged',onNotification);chC.addEventListener('characteristicvaluechanged',onNotification)}catch(e){log('Notifications canal commande non disponibles : '+e.message)}
+ if(attempt!==connectionGeneration)return false;
+ setStage('characteristic.telemetry');
+ const telemetry=await serviceT.getCharacteristic(CH_T);
+ if(attempt!==connectionGeneration)return false;
+ setStage('notifications.telemetry');
+ await telemetry.startNotifications();
+ if(attempt!==connectionGeneration)return false;
+ setStage('notifications.command');
+ try{await command.startNotifications()}catch(e){if(attempt!==connectionGeneration)return false;log('Notifications canal commande non disponibles : '+e.message)}
+ if(attempt!==connectionGeneration)return false;
+ telemetry.removeEventListener('characteristicvaluechanged',onNotification);telemetry.addEventListener('characteristicvaluechanged',onNotification);
+ command.removeEventListener('characteristicvaluechanged',onNotification);command.addEventListener('characteristicvaluechanged',onNotification);
+ chC=command;chT=telemetry;
+ return true;
 }
 function preferredBluetoothDeviceId(){
  try{return localStorage.getItem('vmi_bluetooth_device_id')||''}catch(e){return ''}
@@ -292,56 +310,84 @@ function preferredBluetoothDeviceId(){
 function rememberBluetoothDevice(device){
  try{if(device&&device.id)localStorage.setItem('vmi_bluetooth_device_id',device.id)}catch(e){}
 }
-async function connectDevice(device){
- if(!device||!device.gatt)throw new Error('Appareil Bluetooth invalide.');
- dev=device;manualDisconnect=false;
+async function connectDevice(targetDevice,lockHeld=false,isReconnect=false){
+ if(!targetDevice||!targetDevice.gatt)throw new Error('Appareil Bluetooth invalide.');
+ if(!lockHeld){if(connectionRequestPending)return false;connectionRequestPending=true}
+ const attempt=++connectionGeneration;
+ dev=targetDevice;manualDisconnect=false;
+ clearTimeout(reconnectTimer);
  dev.removeEventListener('gattserverdisconnected',onDisconnect);
  dev.addEventListener('gattserverdisconnected',onDisconnect);
  setStatus('Connexion à '+(dev.name||'la VMI')+'…');
- const server=await dev.gatt.connect();
- await connectCharacteristics(server);
- setStatus('Connecté à '+(dev.name||'la VMI')+'. Synchronisation des données…',true);
- startPolling();
- // Une reconnexion ne doit pas relancer la synchronisation automatique déjà effectuée.
- setTimeout(autoHistory,3000);
+ try{
+  const ready=await runGattConnectionWithTimeout({
+   device:targetDevice,
+   run:async setStage=>{
+    setStage('gatt.connect');
+    const server=await targetDevice.gatt.connect();
+    if(attempt!==connectionGeneration)return false;
+    return connectCharacteristics(server,attempt,setStage);
+   }
+  });
+  if(!ready||attempt!==connectionGeneration)return false;
+  setStatus('Connecté à '+(dev.name||'la VMI')+'. Synchronisation des données…',true);
+  startPolling();
+  setTimeout(autoHistory,3000);
+  return true;
+ }catch(e){
+  if(attempt===connectionGeneration){
+   connectionGeneration++;
+   if(!isReconnect)manualDisconnect=true;
+   clearTimeout(reconnectTimer);cleanupConnection();
+   targetDevice.removeEventListener('gattserverdisconnected',onDisconnect);
+   if(targetDevice.gatt.connected){try{targetDevice.gatt.disconnect()}catch(closeError){log('Échec de fermeture GATT : '+(closeError.message||closeError))}}
+   showError(e);setStatus('Connexion impossible.');
+   log('Échec connexion GATT · '+(e.stage||'étape inconnue')+' · '+(e.name||'Error'));
+  }
+  throw e;
+ }finally{if(!lockHeld)connectionRequestPending=false}
 }
 async function connectBLE(){
  // Un clic explicite démarre une nouvelle session et autorise une synchronisation initiale.
- autoDone=false;manualDisconnect=false;clearTimeout(reconnectTimer);showError('');
- if(!navigator.bluetooth){showError('Web Bluetooth indisponible. Utilise Chrome sur Android ou un navigateur compatible, en HTTPS.');return}
+ if(connectionRequestPending)return;
+ connectionRequestPending=true;autoDone=false;manualDisconnect=false;clearTimeout(reconnectTimer);showError('');
+ if(!navigator.bluetooth){showError('Web Bluetooth indisponible. Utilise Chrome sur Android ou un navigateur compatible, en HTTPS.');setStatus('Connexion impossible.');connectionRequestPending=false;return}
  try{
   /* requestDevice reste directement dans le geste utilisateur requis par le navigateur. */
-  const device=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[SVC_C,SVC_T]});
-  rememberBluetoothDevice(device);
-  await connectDevice(device);
+  const selected=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[SVC_C,SVC_T]});
+  rememberBluetoothDevice(selected);
+  await connectDevice(selected,true,false);
  }catch(e){showError(e);setStatus('Connexion impossible.')}
+ finally{connectionRequestPending=false}
 }
 async function autoConnectAuthorizedDevice(){
+ if(connectionRequestPending)return;
  if(!navigator.bluetooth||typeof navigator.bluetooth.getDevices!=='function'){
   setStatus('Autorisation Bluetooth requise : appuie sur « Se connecter ».');
   return;
  }
+ connectionRequestPending=true;
  try{
   const devices=await navigator.bluetooth.getDevices();
-  const device=chooseAuthorizedDevice(devices,preferredBluetoothDeviceId());
-  if(!device){
+  const selected=chooseAuthorizedDevice(devices,preferredBluetoothDeviceId());
+  if(!selected){
    setStatus(devices.length>1?'Plusieurs appareils sont autorisés. Appuie sur « Se connecter » pour choisir la VMI.':'VMI non encore autorisée. Appuie sur « Se connecter » une première fois.');
    return;
   }
   log('VMI déjà autorisée détectée : tentative de reconnexion automatique.');
-  await connectDevice(device);
+  await connectDevice(selected,true,false);
  }catch(e){
   log('Reconnexion automatique indisponible : '+(e.message||e));
   setStatus('Reconnexion automatique impossible. Appuie sur « Se connecter ».');
- }
+ }finally{connectionRequestPending=false}
 }
 async function reconnect(){
- if(manualDisconnect||!dev)return;
- try{await connectDevice(dev)}
+ if(manualDisconnect||!dev||connectionRequestPending)return;
+ try{await connectDevice(dev,false,true)}
  catch(e){log('Reconnexion échouée : '+e.message);clearTimeout(reconnectTimer);reconnectTimer=setTimeout(reconnect,7000)}
 }
 $('conn').onclick=connectBLE;
-$('disc').onclick=()=>{manualDisconnect=true;clearTimeout(reconnectTimer);cleanupConnection();if(dev&&dev.gatt&&dev.gatt.connected)dev.gatt.disconnect();setStatus('Déconnexion demandée.')};
+$('disc').onclick=()=>{manualDisconnect=true;connectionGeneration++;clearTimeout(reconnectTimer);cleanupConnection();if(dev&&dev.gatt&&dev.gatt.connected)dev.gatt.disconnect();setStatus('Déconnexion demandée.')};
 
 /* Boutons de commande : une commande à la fois, avec vérification de l'état renvoyé par la VMI */
 const EXPECT={24:v=>['vit',v+1,'Vitesse '+(v+1)],25:v=>['boost',v,'Boost '+(v?'activé':'arrêté')],26:v=>['hol',v,'Mode vacances '+(v?'activé':'arrêté')]};
